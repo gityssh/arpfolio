@@ -1,0 +1,1646 @@
+#!/usr/bin/env bash
+# =============================================================================
+# ARPfolio - Local network discovery and headless-device SSH manager
+# =============================================================================
+#
+# ARPfolio discovers IPv4 devices on the local Layer-2 network, checks their
+# configured SSH ports, and remembers devices by MAC address rather than IP.
+# This makes a device recognizable when its DHCP-assigned address changes.
+#
+# Repository-ready single-file implementation.
+#
+# Requirements:
+#   Bash 4.3+, iproute2, arp-scan, Nmap, util-linux (flock), awk, sort, and
+#   standard GNU/Linux utilities. sudo is needed for ARP discovery unless run as
+#   root; the OpenSSH client is needed only for the connect command.
+#
+# Data:
+#   ${XDG_DATA_HOME:-$HOME/.local/share}/arpfolio/devices.tsv
+#   ${XDG_DATA_HOME:-$HOME/.local/share}/arpfolio/accounts.tsv
+#   Device identity (MAC/IP history) is separate from SSH account profiles.
+#   Neither file contains passwords or private keys.
+#
+# Usage examples:
+#   arpfolio
+#   arpfolio remember ec:b5:0a:98:3e:a0 radxa-q6a
+#   arpfolio remember 60:e9:aa:53:8a:a5 beaglebone --user debian --port 22
+#   arpfolio list
+#   arpfolio remember ec:b5:0a:98:3e:a0 radxa-q6a --user root
+#   arpfolio connect radxa@radxa-q6a
+#   arpfolio set-default radxa-q6a radxa
+#   arpfolio connect radxa-q6a --interface enp3s0
+#   arpfolio forget ec:b5:0a:98:3e:a0
+#   arpfolio forget-device beaglebone
+#
+# Environment overrides:
+#   ARPFOLIO_DATA_DIR  Override the registry directory.
+#   IFACE              Network interface for scans (otherwise default route).
+#   SSH_USER           Default SSH user for newly remembered devices.
+#   SSH_PORT           Default SSH port for unregistered devices and remember.
+#   NO_COLOR           Disable ANSI colors when set to a non-empty value.
+#
+# Notes:
+#   - ARP discovery is limited to the local IPv4 broadcast domain/VLAN.
+#   - A MAC address identifies a network interface, not necessarily a whole
+#     physical board. A board with Ethernet and Wi-Fi can have two MACs.
+#   - SSH OPEN means the TCP port accepts connections; it does not mean that
+#     authentication will succeed.
+#   - Use only on networks you own or are authorized to administer.
+# =============================================================================
+
+set -o nounset
+set -o pipefail
+
+readonly PROGRAM_NAME="arpfolio"
+readonly VERSION="9.1.0"
+readonly REGISTRY_HEADER=$'# ARPfolio device registry v1\n# MAC_ADDRESS\tDEVICE_NAME\tSSH_USER\tSSH_PORT\tLAST_IP\tLAST_SEEN'
+readonly ACCOUNT_HEADER=$'# ARPfolio SSH account registry v1\n# DEVICE_NAME\tSSH_USER\tSSH_PORT\tIS_DEFAULT' 
+
+# The XDG base directory is preferred. ARPFOLIO_DATA_DIR is useful for testing,
+# portable deployments, and users who deliberately want a custom location.
+DATA_DIR="${ARPFOLIO_DATA_DIR:-${XDG_DATA_HOME:-${HOME:-}/.local/share}/arpfolio}"
+REGISTRY_FILE="$DATA_DIR/devices.tsv"
+ACCOUNT_FILE="$DATA_DIR/accounts.tsv"
+LOCK_FILE="$DATA_DIR/.registry.lock"
+
+# Defaults can be overridden through environment variables or scan options.
+DEFAULT_SSH_USER="${SSH_USER:-root}"
+DEFAULT_SSH_PORT="${SSH_PORT:-22}"
+NETWORK_INTERFACE="${IFACE:-}"
+COLOR_ENABLED=1
+
+# ANSI colors are initialized only for interactive output. Table borders use
+# WHITE independently of row-status colors, so they remain visually neutral.
+BOLD="" DIM="" WHITE="" GREEN="" CYAN="" YELLOW="" RED="" MAGENTA="" NC=""
+
+# Scan result arrays. An entry in DEVICES is: IP<TAB>MAC<TAB>MANUFACTURER.
+declare -a DEVICES=()
+declare -a IPS=()
+declare -A SSH_STATE=()       # key: "IP|PORT" -> OPEN/CLOSED/FILTERED/UNKNOWN
+declare -A IP_MAC_COUNT=()   # key: IP -> number of distinct MACs observed
+declare -A MAC_IP_COUNT=()   # key: MAC -> number of distinct IPs observed
+declare -A SEEN_MAC=()        # key: MAC -> observed in the current successful ARP scan
+
+declare -A REG_NAME=()        # key: normalized MAC -> saved device name
+declare -A REG_USER=()        # key: normalized MAC -> SSH username
+declare -A REG_PORT=()        # key: normalized MAC -> SSH port
+declare -A REG_LAST_IP=()     # key: normalized MAC -> last discovered IPv4 address
+declare -A REG_LAST_SEEN=()   # key: normalized MAC -> timestamp
+
+declare -A ACCOUNT_PORT=()     # key: "DEVICE_NAME|SSH_USER" -> SSH port
+declare -A ACCOUNT_DEFAULT=()  # key: "DEVICE_NAME|SSH_USER" -> 1 if default
+
+declare -A IP_CHANGED_FROM=()  # key: MAC -> previous IP, populated by the latest scan
+
+TMP_DIR=""
+LOCK_FD=""
+
+# -----------------------------------------------------------------------------
+# General helpers
+# -----------------------------------------------------------------------------
+
+usage_error() {
+    printf '%sError:%s %s\n' "$RED" "$NC" "$*" >&2
+    exit 2
+}
+
+fatal() {
+    printf '%sError:%s %s\n' "$RED" "$NC" "$*" >&2
+    exit 1
+}
+
+warn() {
+    printf '%sWarning:%s %s\n' "$YELLOW" "$NC" "$*" >&2
+}
+
+info() {
+    printf '%s\n' "$*"
+}
+
+init_colors() {
+    if [[ -t 1 && -z "${NO_COLOR:-}" && "$COLOR_ENABLED" -eq 1 ]]; then
+        BOLD=$'\033[1m'
+        DIM=$'\033[2m'
+        WHITE=$'\033[0;37m'
+        GREEN=$'\033[1;32m'
+        CYAN=$'\033[1;36m'
+        YELLOW=$'\033[1;33m'
+        RED=$'\033[1;31m'
+        MAGENTA=$'\033[1;35m'
+        NC=$'\033[0m'
+    else
+        BOLD="" DIM="" WHITE="" GREEN="" CYAN="" YELLOW="" RED="" MAGENTA="" NC=""
+    fi
+}
+
+cleanup() {
+    if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+        rm -rf -- "$TMP_DIR"
+    fi
+}
+trap cleanup EXIT
+
+is_valid_mac() {
+    [[ "${1,,}" =~ ^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$ ]]
+}
+
+is_valid_ipv4() {
+    local ip="$1" octet
+    local -a octets=()
+    [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS='.' read -r -a octets <<< "$ip"
+    (( ${#octets[@]} == 4 )) || return 1
+    for octet in "${octets[@]}"; do
+        [[ "$octet" =~ ^[0-9]{1,3}$ ]] || return 1
+        (( 10#$octet <= 255 )) || return 1
+    done
+    return 0
+}
+
+is_valid_port() {
+    [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+
+is_valid_name() {
+    # A conservative portable name keeps TSV parsing and command completion easy.
+    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$ ]]
+}
+
+is_valid_user() {
+    # Common Unix account-name syntax. This intentionally excludes shell syntax.
+    [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_.-]*\$?$ ]]
+}
+
+normalize_mac() {
+    printf '%s' "${1,,}"
+}
+
+clip_text() {
+    # Print a display-safe, width-limited string. The registry retains full data.
+    local value="$1" width="$2"
+    if (( width <= 0 )); then
+        return 0
+    elif (( ${#value} > width )); then
+        if (( width >= 4 )); then
+            printf '%s...' "${value:0:width-3}"
+        else
+            printf '%s' "${value:0:width}"
+        fi
+    else
+        printf '%s' "$value"
+    fi
+}
+
+terminal_columns() {
+    local cols=""
+    if [[ -t 1 ]] && command -v tput >/dev/null 2>&1; then
+        cols="$(tput cols 2>/dev/null || true)"
+    fi
+    if [[ ! "$cols" =~ ^[0-9]+$ ]] || (( cols < 40 )); then
+        cols="${COLUMNS:-100}"
+    fi
+    [[ "$cols" =~ ^[0-9]+$ ]] || cols=100
+    printf '%s' "$cols"
+}
+
+# -----------------------------------------------------------------------------
+# Dependency checks and package-manager guidance
+# -----------------------------------------------------------------------------
+
+check_bash_version() {
+    (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )) || fatal "Bash 4.3 or newer is required; found ${BASH_VERSION}."
+}
+
+package_install_hint() {
+    # Parse only ID and ID_LIKE instead of sourcing os-release. Some distros
+    # define a VERSION variable, which would collide with this script's readonly
+    # application-version constant.
+    local distro="unknown" like="" install_prefix="sudo "
+    if [[ -r /etc/os-release ]]; then
+        distro="$(awk -F= '$1 == "ID" {gsub(/"/, "", $2); print $2; exit}' /etc/os-release)"
+        like="$(awk -F= '$1 == "ID_LIKE" {sub(/^[^=]*=/, ""); gsub(/"/, ""); print; exit}' /etc/os-release)"
+        [[ -n "$distro" ]] || distro="unknown"
+    fi
+    if (( EUID == 0 )) || ! command -v sudo >/dev/null 2>&1; then
+        install_prefix=""
+        (( EUID == 0 )) || printf 'Run the installation command below as root (sudo is not installed).\n' >&2
+    fi
+
+    printf '\nMissing dependencies: %s\n' "$*" >&2
+    printf 'Install the ARPfolio dependencies using the command for your distribution:\n' >&2
+
+    case " $distro $like " in
+        *" fedora "*|*" rhel "*|*" centos "*)
+            printf '  %sdnf install iproute arp-scan nmap openssh-clients sudo util-linux gawk coreutils findutils\n' "$install_prefix" >&2
+            ;;
+        *" ubuntu "*|*" debian "*)
+            printf '  %sapt update && %sapt install iproute2 arp-scan nmap openssh-client sudo util-linux gawk coreutils\n' "$install_prefix" "$install_prefix" >&2
+            ;;
+        *" arch "*|*" manjaro "*)
+            printf '  %spacman -S --needed iproute2 arp-scan nmap openssh sudo util-linux gawk coreutils\n' "$install_prefix" >&2
+            ;;
+        *" opensuse "*|*" suse "*)
+            printf '  %szypper install iproute2 arp-scan nmap openssh-clients sudo util-linux gawk coreutils\n' "$install_prefix" >&2
+            ;;
+        *" alpine "*)
+            printf '  %sapk add iproute2 arp-scan nmap openssh-client sudo util-linux gawk coreutils\n' "$install_prefix" >&2
+            ;;
+        *)
+            printf '  Install packages providing: iproute2, arp-scan, nmap, OpenSSH client, sudo (unless running as root), util-linux (flock), awk, and core utilities.\n' >&2
+            printf '  Detected distribution: %s\n' "$distro" >&2
+            ;;
+    esac
+}
+
+require_commands() {
+    local context="$1" cmd
+    local -a required=(awk sort date mkdir mktemp chmod mv rm cat sed)
+    case "$context" in
+        scan|connect)
+            required+=(ip arp-scan nmap flock)
+            # Non-root users need sudo for ARP discovery; root can run arp-scan
+            # directly and should not need a sudo installation.
+            (( EUID == 0 )) || required+=(sudo)
+            ;;
+        registry-write)
+            required+=(flock)
+            ;;
+        connect-ssh)
+            required+=(ssh)
+            ;;
+    esac
+
+    local -a missing=()
+    for cmd in "${required[@]}"; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+
+    if (( ${#missing[@]} > 0 )); then
+        package_install_hint "${missing[*]}"
+        exit 1
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Registry management
+# -----------------------------------------------------------------------------
+
+ensure_data_directory() {
+    [[ -n "${HOME:-}" ]] || fatal 'HOME is not set; cannot determine the registry location.'
+    umask 077
+    mkdir -p -- "$DATA_DIR" || fatal "Cannot create data directory: $DATA_DIR"
+    chmod 700 -- "$DATA_DIR" 2>/dev/null || true
+}
+
+acquire_registry_lock() {
+    ensure_data_directory
+    exec {LOCK_FD}>"$LOCK_FILE" || fatal "Cannot open registry lock: $LOCK_FILE"
+    flock -x "$LOCK_FD" || fatal 'Could not acquire the registry lock.'
+}
+
+release_registry_lock() {
+    if [[ -n "$LOCK_FD" ]]; then
+        flock -u "$LOCK_FD" 2>/dev/null || true
+        { exec {LOCK_FD}>&-; } 2>/dev/null || true
+        LOCK_FD=""
+    fi
+}
+
+create_registry_if_needed() {
+    ensure_data_directory
+    acquire_registry_lock
+
+    if [[ ! -e "$REGISTRY_FILE" ]]; then
+        local temp
+        temp="$(mktemp "$DATA_DIR/.devices.tsv.XXXXXX")" || fatal 'Cannot create registry file.'
+        printf '%s\n' "$REGISTRY_HEADER" > "$temp"
+        chmod 600 "$temp"
+        mv -f -- "$temp" "$REGISTRY_FILE"
+    fi
+    [[ -f "$REGISTRY_FILE" ]] || {
+        release_registry_lock
+        fatal "Registry path is not a regular file: $REGISTRY_FILE"
+    }
+
+    # v9.0 stored one SSH account alongside each MAC record. On first v9.1
+    # startup, import those accounts into accounts.tsv without altering the
+    # original device registry. The migration is idempotent and atomic.
+    if [[ ! -e "$ACCOUNT_FILE" ]]; then
+        local rows temp line mac name user port last_ip last_seen extra key
+        local -A migrated_pairs=()
+        rows="$(mktemp "$DATA_DIR/.accounts.rows.XXXXXX")" || {
+            release_registry_lock
+            fatal 'Cannot create account migration staging file.'
+        }
+        temp="$(mktemp "$DATA_DIR/.accounts.tsv.XXXXXX")" || {
+            rm -f -- "$rows"
+            release_registry_lock
+            fatal 'Cannot create account registry temporary file.'
+        }
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ -z "$line" || "$line" == \#* ]] && continue
+            IFS=$'\t' read -r mac name user port last_ip last_seen extra <<< "$line"
+            [[ -n "$extra" ]] && continue
+            is_valid_name "$name" && is_valid_user "$user" && is_valid_port "$port" || continue
+            key="$name|$user"
+            [[ -n "${migrated_pairs[$key]:-}" ]] && continue
+            migrated_pairs["$key"]=1
+            printf '%s\t%s\t%s\t0\n' "$name" "$user" "$((10#$port))" >> "$rows"
+        done < "$REGISTRY_FILE"
+        {
+            printf '%s\n' "$ACCOUNT_HEADER"
+            if [[ -s "$rows" ]]; then
+                sort -t $'\t' -k1,1 -k2,2 "$rows"
+            fi
+        } > "$temp" || {
+            rm -f -- "$rows" "$temp"
+            release_registry_lock
+            fatal 'Could not migrate the v9.0 SSH account records.'
+        }
+        chmod 600 "$temp" && mv -f -- "$temp" "$ACCOUNT_FILE" || {
+            rm -f -- "$rows" "$temp"
+            release_registry_lock
+            fatal 'Could not install the migrated SSH account registry.'
+        }
+        rm -f -- "$rows"
+    fi
+
+    [[ -f "$ACCOUNT_FILE" ]] || {
+        release_registry_lock
+        fatal "Account registry path is not a regular file: $ACCOUNT_FILE"
+    }
+    chmod 600 -- "$REGISTRY_FILE" "$ACCOUNT_FILE" 2>/dev/null || warn 'Could not restrict permissions on one or more registry files.'
+    release_registry_lock
+}
+
+load_accounts() {
+    local line name user port is_default extra key
+    local -A seen_default=()
+    ACCOUNT_PORT=()
+    ACCOUNT_DEFAULT=()
+    [[ -f "$ACCOUNT_FILE" ]] || return 0
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        IFS=$'\t' read -r name user port is_default extra <<< "$line"
+        if ! is_valid_name "$name" || ! is_valid_user "$user" ||
+           ! is_valid_port "$port" ||
+           ([[ "$is_default" != 0 && "$is_default" != 1 ]] || [[ -n "${extra:-}" ]]); then
+            warn "Ignoring malformed account registry row: $line"
+            continue
+        fi
+        if [[ "$is_default" == 1 ]]; then
+            if [[ -n "${seen_default[$name]:-}" ]]; then
+                warn "Multiple default accounts were found for '$name'; keeping the first one in accounts.tsv."
+                is_default=0
+            else
+                seen_default["$name"]=1
+            fi
+        fi
+        key="$name|$user"
+        ACCOUNT_PORT["$key"]="$((10#$port))"
+        ACCOUNT_DEFAULT["$key"]="$is_default"
+    done < "$ACCOUNT_FILE"
+}
+
+load_registry() {
+    local line mac name user port last_ip last_seen extra
+    REG_NAME=()
+    REG_USER=()
+    REG_PORT=()
+    REG_LAST_IP=()
+    REG_LAST_SEEN=()
+
+    [[ -f "$REGISTRY_FILE" ]] || return 0
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        IFS=$'\t' read -r mac name user port last_ip last_seen extra <<< "$line"
+        mac="${mac,,}"
+        if ! is_valid_mac "$mac" || ! is_valid_name "$name" ||
+           ! is_valid_user "$user" || ! is_valid_port "$port" ||
+           { [[ "$last_ip" != "-" ]] && ! is_valid_ipv4 "$last_ip"; } ||
+           [[ -z "$last_seen" || -n "${extra:-}" ]]; then
+            warn "Ignoring malformed registry row: $line"
+            continue
+        fi
+        REG_NAME["$mac"]="$name"
+        REG_USER["$mac"]="$user"
+        REG_PORT["$mac"]="$((10#$port))"
+        REG_LAST_IP["$mac"]="$last_ip"
+        REG_LAST_SEEN["$mac"]="$last_seen"
+    done < "$REGISTRY_FILE"
+
+    load_accounts
+}
+
+# Return the number of saved SSH accounts belonging to a device name.
+account_count() {
+    local name="$1" key count=0
+    for key in "${!ACCOUNT_PORT[@]}"; do
+        [[ "${key%%|*}" == "$name" ]] && ((count += 1))
+    done
+    printf '%s' "$count"
+}
+
+# Print the selected/default account, or the only account when there is one.
+# Multiple accounts without a default intentionally return an empty string.
+default_account_user() {
+    local name="$1" key user="" count=0
+    for key in "${!ACCOUNT_PORT[@]}"; do
+        [[ "${key%%|*}" == "$name" ]] || continue
+        ((count += 1))
+        if [[ "${ACCOUNT_DEFAULT[$key]:-0}" == 1 ]]; then
+            printf '%s' "${key#*|}"
+            return 0
+        fi
+        user="${key#*|}"
+    done
+    (( count == 1 )) && printf '%s' "$user"
+}
+
+account_is_registered() {
+    local key="$1|$2"
+    [[ -n "${ACCOUNT_PORT[$key]:-}" ]]
+}
+
+account_port() {
+    local key="$1|$2"
+    printf '%s' "${ACCOUNT_PORT[$key]:-${3:-$DEFAULT_SSH_PORT}}"
+}
+
+# Choose the port that represents this device in scan output. Prefer the
+# default/only profile; when no default exists, show an open saved account port
+# if one is available, otherwise fall back to the interface's remembered port.
+device_scan_port() {
+    local name="$1" ip="$2" fallback="$3" user key port
+    user="$(default_account_user "$name")"
+    if [[ -n "$user" ]]; then
+        account_port "$name" "$user" "$fallback"
+        return 0
+    fi
+    for key in "${!ACCOUNT_PORT[@]}"; do
+        [[ "${key%%|*}" == "$name" ]] || continue
+        port="${ACCOUNT_PORT[$key]}"
+        if [[ "${SSH_STATE[$ip|$port]:-UNKNOWN}" == OPEN ]]; then
+            printf '%s' "$port"
+            return 0
+        fi
+    done
+    printf '%s' "$fallback"
+}
+
+upsert_account_locked() {
+    local name="$1" user="$2" port="$3" key="$1|$2"
+    ACCOUNT_PORT["$key"]="$port"
+    ACCOUNT_DEFAULT["$key"]="${ACCOUNT_DEFAULT[$key]:-0}"
+}
+
+save_accounts_locked() {
+    local rows temp key name user
+    rows="$(mktemp "$DATA_DIR/.accounts.rows.XXXXXX")" || fatal 'Cannot create account staging file.'
+    temp="$(mktemp "$DATA_DIR/.accounts.tsv.XXXXXX")" || {
+        rm -f -- "$rows"
+        fatal 'Cannot create account temporary file.'
+    }
+    for key in "${!ACCOUNT_PORT[@]}"; do
+        name="${key%%|*}"
+        user="${key#*|}"
+        printf '%s\t%s\t%s\t%s\n' "$name" "$user" "${ACCOUNT_PORT[$key]}" "${ACCOUNT_DEFAULT[$key]:-0}" >> "$rows"
+    done
+    {
+        printf '%s\n' "$ACCOUNT_HEADER"
+        if [[ -s "$rows" ]]; then
+            sort -t $'\t' -k1,1 -k2,2 "$rows"
+        fi
+    } > "$temp" || {
+        rm -f -- "$rows" "$temp"
+        fatal 'Could not write the account registry.'
+    }
+    chmod 600 "$temp" && mv -f -- "$temp" "$ACCOUNT_FILE" || {
+        rm -f -- "$rows" "$temp"
+        fatal 'Could not atomically replace the account registry.'
+    }
+    rm -f -- "$rows"
+}
+
+save_registry_locked() {
+    local rows temp mac
+    rows="$(mktemp "$DATA_DIR/.devices.rows.XXXXXX")" || fatal 'Cannot create registry staging file.'
+    temp="$(mktemp "$DATA_DIR/.devices.tsv.XXXXXX")" || {
+        rm -f -- "$rows"
+        fatal 'Cannot create registry temporary file.'
+    }
+
+    for mac in "${!REG_NAME[@]}"; do
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$mac" "${REG_NAME[$mac]}" "${REG_USER[$mac]}" \
+            "${REG_PORT[$mac]}" "${REG_LAST_IP[$mac]}" \
+            "${REG_LAST_SEEN[$mac]}" >> "$rows"
+    done
+
+    {
+        printf '%s\n' "$REGISTRY_HEADER"
+        if [[ -s "$rows" ]]; then
+            sort -t $'\t' -k2,2 -k1,1 "$rows"
+        fi
+    } > "$temp" || {
+        rm -f -- "$rows" "$temp"
+        fatal 'Could not write the registry.'
+    }
+
+    chmod 600 "$temp" || {
+        rm -f -- "$rows" "$temp"
+        fatal 'Could not secure registry permissions.'
+    }
+    mv -f -- "$temp" "$REGISTRY_FILE" || {
+        rm -f -- "$rows" "$temp"
+        fatal 'Could not atomically replace the registry.'
+    }
+    rm -f -- "$rows"
+}
+
+# -----------------------------------------------------------------------------
+# Device registration commands
+# -----------------------------------------------------------------------------
+
+command_remember() {
+    local mac="$1" name="$2" user="$DEFAULT_SSH_USER" port="$DEFAULT_SSH_PORT"
+    shift 2
+
+    while (( $# > 0 )); do
+        case "$1" in
+            --user)
+                (( $# >= 2 )) || usage_error '--user requires a username.'
+                user="$2"; shift 2
+                ;;
+            --port)
+                (( $# >= 2 )) || usage_error '--port requires a TCP port.'
+                port="$2"; shift 2
+                ;;
+            -h|--help)
+                show_help; exit 0
+                ;;
+            *) usage_error "Unknown remember option: $1" ;;
+        esac
+    done
+
+    is_valid_mac "$mac" || usage_error "Invalid MAC address: $mac"
+    is_valid_name "$name" || usage_error 'Device name must be 1-48 characters: letters, digits, dot, underscore, or hyphen; it must start with a letter or digit.'
+    is_valid_user "$user" || usage_error "Invalid SSH username: $user"
+    is_valid_port "$port" || usage_error "Invalid SSH port: $port"
+    mac="$(normalize_mac "$mac")"
+    port="$((10#$port))"
+
+    require_commands registry-write
+    create_registry_if_needed
+    acquire_registry_lock
+    load_registry
+
+    local action='registered'
+    if [[ -n "${REG_NAME[$mac]:-}" ]]; then
+        action='updated'
+    fi
+
+    REG_NAME["$mac"]="$name"
+    REG_USER["$mac"]="$user"
+    REG_PORT["$mac"]="$port"
+    REG_LAST_IP["$mac"]="${REG_LAST_IP[$mac]:--}"
+    REG_LAST_SEEN["$mac"]="${REG_LAST_SEEN[$mac]:--}"
+    upsert_account_locked "$name" "$user" "$port"
+    save_registry_locked
+    save_accounts_locked
+    release_registry_lock
+
+    printf '%sInterface %s successfully.%s\n' "$GREEN" "$action" "$NC"
+    printf '  Name    : %s\n  MAC     : %s\n  Account : %s@%s (port %s)\n' "$name" "$mac" "$user" "$name" "$port"
+    printf '  Accounts: %s saved for this device\n' "$(account_count "$name")"
+    if (( $(account_count "$name") > 1 )) && [[ -z "$(default_account_user "$name")" ]]; then
+        printf '  Default : not set; use USER@%s or run: arpfolio set-default %s USER\n' "$name" "$name"
+    fi
+    printf '  File    : %s\n' "$REGISTRY_FILE"
+}
+
+command_list() {
+    require_commands registry-write
+    create_registry_if_needed
+    load_registry
+
+    local count=${#REG_NAME[@]} mac name user port ip seen key selected_default
+    printf '\n%sSAVED DEVICES%s  (%d registered network interfaces)\n\n' "$BOLD" "$NC" "$count"
+    if (( count == 0 )); then
+        printf '  No devices saved yet. Use:\n  %sremember MAC_ADDRESS DEVICE_NAME%s\n\n' "$CYAN" "$NC"
+    else
+        printf '  %-18s %-19s %-17s %-12s %-25s %s\n' \
+            'DEVICE' 'LAST KNOWN IP' 'MAC ADDRESS' 'SSH USER' 'LAST SEEN' 'PORT'
+        printf '  %-18s %-19s %-17s %-12s %-25s %s\n' \
+            '------------------' '-------------------' '-----------------' '------------' '-------------------------' '----'
+
+        while IFS=$'\t' read -r mac name user port ip seen; do
+            [[ -n "$mac" ]] || continue
+            user="$(default_account_user "$name")"
+            if [[ -n "$user" ]]; then
+                port="$(account_port "$name" "$user" "$port")"
+            else
+                user='MULTIPLE'
+                port='MULTIPLE'
+            fi
+            printf '  %-18s %-19s %-17s %-12s %-25s %s\n' \
+                "$name" "$ip" "$mac" "$user" "$seen" "$port"
+        done < <(for mac in "${!REG_NAME[@]}"; do
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$mac" "${REG_NAME[$mac]}" "${REG_USER[$mac]}" "${REG_PORT[$mac]}" \
+                "${REG_LAST_IP[$mac]}" "${REG_LAST_SEEN[$mac]}"
+        done | sort -t $'\t' -k2,2 -k1,1)
+    fi
+
+    printf '\n%sSSH ACCOUNTS%s\n' "$BOLD" "$NC"
+    if (( ${#ACCOUNT_PORT[@]} == 0 )); then
+        printf '  No SSH accounts saved. Use: arpfolio remember MAC DEVICE --user USER\n'
+    else
+        printf '  %-18s %-16s %-8s %s\n' 'DEVICE' 'USERNAME' 'PORT' 'DEFAULT'
+        for key in "${!ACCOUNT_PORT[@]}"; do
+            name="${key%%|*}"; user="${key#*|}"
+            selected_default="$(default_account_user "$name")"
+            printf '  %-18s %-16s %-8s %s\n' "$name" "$user" "${ACCOUNT_PORT[$key]}" \
+                "$( [[ "$selected_default" == "$user" ]] && printf 'yes' || printf 'no' )"
+        done | sort
+    fi
+    printf '\n  Note: saved IPs are last-known values, not a live status check.\n\n'
+}
+
+command_forget_mac() {
+    local mac="$1" old_name other_mac key remaining=0 removed_accounts=0
+    is_valid_mac "$mac" || usage_error "Invalid MAC address: $mac"
+    mac="$(normalize_mac "$mac")"
+
+    require_commands registry-write
+    create_registry_if_needed
+    acquire_registry_lock
+    load_registry
+
+    if [[ -z "${REG_NAME[$mac]:-}" ]]; then
+        release_registry_lock
+        fatal "No saved device entry exists for MAC $mac."
+    fi
+
+    old_name="${REG_NAME[$mac]}"
+    unset "REG_NAME[$mac]" "REG_USER[$mac]" "REG_PORT[$mac]" "REG_LAST_IP[$mac]" "REG_LAST_SEEN[$mac]"
+
+    # SSH accounts belong to the named device, not an individual interface.
+    # Keep them while another interface remains, but remove them with the final
+    # interface so the registry cannot accumulate unreachable account profiles.
+    for other_mac in "${!REG_NAME[@]}"; do
+        [[ "${REG_NAME[$other_mac]}" == "$old_name" ]] && remaining=1
+    done
+    if (( remaining == 0 )); then
+        for key in "${!ACCOUNT_PORT[@]}"; do
+            [[ "${key%%|*}" == "$old_name" ]] || continue
+            unset "ACCOUNT_PORT[$key]" "ACCOUNT_DEFAULT[$key]"
+            ((removed_accounts += 1))
+        done
+    fi
+
+    save_registry_locked
+    (( removed_accounts > 0 )) && save_accounts_locked
+    release_registry_lock
+    printf 'Removed MAC %s from device %s.' "$mac" "$old_name"
+    if (( removed_accounts > 0 )); then
+        printf ' Removed %d SSH account profile(s) because this was the final interface.' "$removed_accounts"
+    fi
+    printf '\n'
+}
+
+command_forget_device() {
+    local name="$1" mac key removed=0
+    is_valid_name "$name" || usage_error "Invalid device name: $name"
+
+    require_commands registry-write
+    create_registry_if_needed
+    acquire_registry_lock
+    load_registry
+
+    for mac in "${!REG_NAME[@]}"; do
+        if [[ "${REG_NAME[$mac]}" == "$name" ]]; then
+            unset "REG_NAME[$mac]" "REG_USER[$mac]" "REG_PORT[$mac]" "REG_LAST_IP[$mac]" "REG_LAST_SEEN[$mac]"
+            ((removed += 1))
+        fi
+    done
+
+    if (( removed == 0 )); then
+        release_registry_lock
+        fatal "No saved device named '$name' exists."
+    fi
+
+    for key in "${!ACCOUNT_PORT[@]}"; do
+        [[ "${key%%|*}" == "$name" ]] && { unset "ACCOUNT_PORT[$key]" "ACCOUNT_DEFAULT[$key]"; }
+    done
+    save_registry_locked
+    save_accounts_locked
+    release_registry_lock
+    printf 'Removed device %s, %d registered MAC address(es), and its SSH accounts.\n' "$name" "$removed"
+}
+
+# -----------------------------------------------------------------------------
+# Network discovery and SSH port scanning
+# -----------------------------------------------------------------------------
+
+detect_interface() {
+    if [[ -z "$NETWORK_INTERFACE" ]]; then
+        NETWORK_INTERFACE="$(ip -o -4 route show default 2>/dev/null | awk 'NR==1 {print $5}')"
+    fi
+    [[ -n "$NETWORK_INTERFACE" ]] || fatal 'No default IPv4 interface found. Specify one with --interface IFACE or IFACE=wlan0.'
+    ip link show "$NETWORK_INTERFACE" >/dev/null 2>&1 || fatal "Network interface '$NETWORK_INTERFACE' does not exist."
+
+    local cidr
+    cidr="$(ip -o -4 addr show dev "$NETWORK_INTERFACE" scope global 2>/dev/null | awk 'NR==1 {print $4}')"
+    [[ -n "$cidr" ]] || fatal "No global IPv4 address is assigned to '$NETWORK_INTERFACE'."
+}
+
+prepare_scan_arrays() {
+    DEVICES=()
+    IPS=()
+    SSH_STATE=()
+    IP_MAC_COUNT=()
+    MAC_IP_COUNT=()
+    SEEN_MAC=()
+    IP_CHANGED_FROM=()
+}
+
+parse_arp_results() {
+    # arp-scan output starts with IPv4, MAC, then an optional vendor string.
+    # arp-scan can repeat a reply with a trailing '(DUP: N)' marker. The AWK
+    # filter removes that marker and deduplicates identical IP/MAC pairs while
+    # preserving distinct MACs that claim the same IP (possible IP conflict).
+    mapfile -t DEVICES < <(
+        awk '
+            /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[[:space:]]/ {
+                if ($2 !~ /^[[:xdigit:]][[:xdigit:]](:[[:xdigit:]][[:xdigit:]]){5}$/) next
+                ip = $1
+                mac = tolower($2)
+                key = ip SUBSEP mac
+                if (seen[key]++) next
+
+                last = NF
+                if (last >= 4 && $(last-1) == "(DUP:" && $last ~ /^[0-9]+\)$/) {
+                    last -= 2
+                }
+                vendor = ""
+                for (i = 3; i <= last; i++) {
+                    vendor = vendor (i == 3 ? "" : " ") $i
+                }
+                if (vendor == "") vendor = "Unknown"
+                print ip "\t" mac "\t" vendor
+            }
+        ' "$TMP_DIR/arp.txt" |
+        # Sort numerically by the four IPv4 octets; portable across common
+        # Linux sort implementations and avoids lexicographic .100/.12 order.
+        sort -t '.' -k1,1n -k2,2n -k3,3n -k4,4n
+    )
+
+    local ip mac vendor
+    declare -A seen_ip=()
+    for line in "${DEVICES[@]}"; do
+        IFS=$'\t' read -r ip mac vendor <<< "$line"
+        SEEN_MAC["$mac"]=1
+        if [[ -z "${seen_ip[$ip]:-}" ]]; then
+            seen_ip["$ip"]=1
+            IPS+=("$ip")
+        fi
+        IP_MAC_COUNT["$ip"]=$(( ${IP_MAC_COUNT[$ip]:-0} + 1 ))
+        MAC_IP_COUNT["$mac"]=$(( ${MAC_IP_COUNT[$mac]:-0} + 1 ))
+    done
+}
+
+make_port_list() {
+    # Scan every distinct configured SSH port in one Nmap invocation. Registered
+    # devices use their own saved port; unknown devices use DEFAULT_SSH_PORT.
+    local mac port
+    declare -A port_seen=()
+    port_seen["$DEFAULT_SSH_PORT"]=1
+    for mac in "${!REG_PORT[@]}"; do
+        port_seen["${REG_PORT[$mac]}"]=1
+    done
+    local account_key
+    for account_key in "${!ACCOUNT_PORT[@]}"; do
+        port_seen["${ACCOUNT_PORT[$account_key]}"]=1
+    done
+    printf '%s\n' "${!port_seen[@]}" | sort -n | awk 'BEGIN{ORS=""}{if(NR>1)printf ",";printf "%s",$0}END{printf "\n"}'
+}
+
+parse_nmap_results() {
+    # Nmap grepable output may list several ports after 'Ports:'. Extract all
+    # port states as IP|PORT keys. Open means a TCP connect completed; it does
+    # not verify SSH credentials or the remote account.
+    local ip port state
+    while IFS=$'\t' read -r ip port state; do
+        [[ -n "$ip" && -n "$port" ]] || continue
+        case "$state" in
+            open) SSH_STATE["$ip|$port"]="OPEN" ;;
+            closed) SSH_STATE["$ip|$port"]="CLOSED" ;;
+            filtered|open\|filtered|closed\|filtered) SSH_STATE["$ip|$port"]="FILTERED" ;;
+            *) SSH_STATE["$ip|$port"]="UNKNOWN" ;;
+        esac
+    done < <(
+        awk '
+            /^Host: / {
+                ip = $2
+                line = $0
+                if (line !~ /Ports: /) next
+                sub(/^.*Ports: /, "", line)
+                count = split(line, entries, ",")
+                for (i = 1; i <= count; i++) {
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", entries[i])
+                    split(entries[i], fields, "/")
+                    if (fields[1] ~ /^[0-9]+$/ && fields[2] != "") {
+                        print ip "\t" fields[1] "\t" fields[2]
+                    }
+                }
+            }
+        ' "$TMP_DIR/nmap.txt"
+    )
+}
+
+update_registry_from_scan() {
+    # Only update saved MACs that were actually observed. Missing devices retain
+    # their previous last IP and timestamp, which is useful for offline reports.
+    local now ip mac vendor line
+    now="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+    declare -A updated_mac=()
+
+    acquire_registry_lock
+    load_registry
+    for line in "${DEVICES[@]}"; do
+        IFS=$'\t' read -r ip mac vendor <<< "$line"
+        if [[ -n "${REG_NAME[$mac]:-}" && -z "${updated_mac[$mac]:-}" ]]; then
+            updated_mac["$mac"]=1
+            # Never persist a last-known address from a contradictory ARP
+            # mapping. It is safer to retain the previous trusted observation.
+            if (( ${IP_MAC_COUNT[$ip]:-0} > 1 || ${MAC_IP_COUNT[$mac]:-0} > 1 )); then
+                continue
+            fi
+            local previous_ip="${REG_LAST_IP[$mac]:--}"
+            if [[ "$previous_ip" != "-" && "$previous_ip" != "$ip" ]]; then
+                IP_CHANGED_FROM["$mac"]="$previous_ip"
+            fi
+            REG_LAST_IP["$mac"]="$ip"
+            REG_LAST_SEEN["$mac"]="$now"
+        fi
+    done
+    save_registry_locked
+    release_registry_lock
+    load_registry
+}
+
+run_discovery() {
+    local quiet="${1:-0}" port_list nmap_rc
+    require_commands scan
+    create_registry_if_needed
+    load_registry
+    detect_interface
+    prepare_scan_arrays
+
+    TMP_DIR="$(mktemp -d)" || fatal 'Could not create a temporary scan directory.'
+
+    if [[ "$quiet" != 1 ]]; then
+        printf '\n%sARPfolio%s  %sv%s%s\n' "$BOLD" "$NC" "$MAGENTA" "$VERSION" "$NC"
+        printf '  Interface : %s%s%s\n' "$GREEN" "$NETWORK_INTERFACE" "$NC"
+        printf '  Network   : %s\n' "$(ip -o -4 addr show dev "$NETWORK_INTERFACE" scope global | awk 'NR==1 {print $4}')"
+        printf '  Started   : %s\n\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+        printf '%s[1/2]%s Discovering local devices with ARP...\n' "$YELLOW" "$NC"
+    else
+        printf '%sDiscovering %s on the local network...%s\n' "$CYAN" "$REG_NAME_TARGET" "$NC"
+    fi
+
+    if (( EUID == 0 )); then
+        if ! arp-scan --interface="$NETWORK_INTERFACE" --localnet \
+            --retry=2 --timeout=500 > "$TMP_DIR/arp.txt" 2> "$TMP_DIR/arp.err"; then
+            [[ -s "$TMP_DIR/arp.err" ]] && sed 's/^/  /' "$TMP_DIR/arp.err" >&2
+            fatal "ARP discovery failed on interface '$NETWORK_INTERFACE'."
+        fi
+    else
+        sudo -v || fatal 'Could not obtain sudo privileges for arp-scan.'
+        if ! sudo arp-scan --interface="$NETWORK_INTERFACE" --localnet \
+            --retry=2 --timeout=500 > "$TMP_DIR/arp.txt" 2> "$TMP_DIR/arp.err"; then
+            [[ -s "$TMP_DIR/arp.err" ]] && sed 's/^/  /' "$TMP_DIR/arp.err" >&2
+            fatal "ARP discovery failed on interface '$NETWORK_INTERFACE'."
+        fi
+    fi
+
+    parse_arp_results
+    if (( ${#IPS[@]} == 0 )); then
+        if [[ "$quiet" != 1 ]]; then
+            printf '\n%sNo IPv4 devices responded to ARP on this network.%s\n' "$YELLOW" "$NC"
+        fi
+        # A successful ARP scan with no replies is still a valid observation.
+        update_registry_from_scan
+        return 0
+    fi
+
+    port_list="$(make_port_list)"
+    if [[ "$quiet" != 1 ]]; then
+        printf '%s[2/2]%s Checking SSH ports on %d unique IP address(es)...\n' \
+            "$YELLOW" "$NC" "${#IPS[@]}"
+    else
+        printf 'Checking SSH availability...\n'
+    fi
+
+    nmap_rc=0
+    nmap -n -Pn -sT -p "$port_list" -T4 --max-retries 2 \
+        --host-timeout 15s --reason -oG - "${IPS[@]}" \
+        > "$TMP_DIR/nmap.txt" 2> "$TMP_DIR/nmap.err" || nmap_rc=$?
+
+    parse_nmap_results
+    if (( nmap_rc != 0 )); then
+        warn "Nmap returned status $nmap_rc. Results without a reported state will appear as UNKNOWN."
+        [[ -s "$TMP_DIR/nmap.err" ]] && sed 's/^/  /' "$TMP_DIR/nmap.err" >&2
+    fi
+
+    update_registry_from_scan
+}
+
+# -----------------------------------------------------------------------------
+# Scan output formatting
+# -----------------------------------------------------------------------------
+
+draw_rule() {
+    local left="$1" middle="$2" right="$3" widths_name="$4"
+    local -n widths_ref="$widths_name"
+    local i _rule
+    printf '  %s%s' "$WHITE" "$left"
+    for i in "${!widths_ref[@]}"; do
+        printf -v _rule '%*s' "$((widths_ref[$i] + 2))" ''
+        _rule="${_rule// /─}"
+        printf '%s' "$_rule"
+        if (( i == ${#widths_ref[@]} - 1 )); then
+            printf '%s%s\n' "$right" "$NC"
+        else
+            printf '%s' "$middle"
+        fi
+    done
+}
+
+print_table_header() {
+    local -a widths=("$1" "$2" "$3" "$4" "$5")
+    local -a headers=("${@:6:5}")
+    local i
+    printf '  %s│%s' "$WHITE" "$NC"
+    for i in "${!widths[@]}"; do
+        printf ' %-*s %s│%s' "${widths[$i]}" "${headers[$i]}" "$WHITE" "$NC"
+    done
+    printf '\n'
+}
+
+command_scan() {
+    run_discovery 0
+    print_scan_report
+}
+
+print_scan_report() {
+    local term_cols device_w ip_w=15 mac_w=17 vendor_w status_w=14
+    local line ip mac vendor name port state row_color status_text
+    local max_vendor=8 max_name=8 open_count=0 closed_count=0 filtered_count=0 unknown_count=0
+    local registered_online=0 unknown_devices=0 conflict_count=0
+
+    term_cols="$(terminal_columns)"
+    device_w=16
+    status_w=13
+    # Main table: DEVICE | IP | MAC | MANUFACTURER | SSH (port encoded in status).
+    # Shrink the vendor column first on narrow terminals; all source values stay
+    # intact in the registry and only their displayed form is abbreviated.
+    vendor_w=$((term_cols - 18 - device_w - ip_w - mac_w - status_w))
+    (( vendor_w > 38 )) && vendor_w=38
+    if (( vendor_w < 6 )); then
+        device_w=12
+        vendor_w=$((term_cols - 18 - device_w - ip_w - mac_w - status_w))
+    fi
+    (( vendor_w < 4 )) && vendor_w=4
+
+    for line in "${DEVICES[@]}"; do
+        IFS=$'\t' read -r ip mac vendor <<< "$line"
+        (( ${#vendor} > max_vendor )) && max_vendor=${#vendor}
+        name="${REG_NAME[$mac]:-UNKNOWN}"
+        (( ${#name} > max_name )) && max_name=${#name}
+    done
+    (( max_name > 20 )) && max_name=20
+    (( max_name > device_w )) && device_w=$max_name
+    vendor_w=$((term_cols - 18 - device_w - ip_w - mac_w - status_w))
+    (( vendor_w > 38 )) && vendor_w=38
+    if (( vendor_w < 6 )); then
+        device_w=12
+        vendor_w=$((term_cols - 18 - device_w - ip_w - mac_w - status_w))
+    fi
+    (( vendor_w < 4 )) && vendor_w=4
+    (( max_vendor < vendor_w )) && vendor_w=$max_vendor
+    (( vendor_w < 4 )) && vendor_w=4
+
+    local -a widths=("$device_w" "$ip_w" "$mac_w" "$vendor_w" "$status_w")
+    printf '\n%sDISCOVERED DEVICES%s  (%d IP/MAC record(s), %d unique IP(s))\n\n' \
+        "$BOLD" "$NC" "${#DEVICES[@]}" "${#IPS[@]}"
+    draw_rule '┌' '┬' '┐' widths
+    print_table_header "${widths[@]}" 'DEVICE' 'IP ADDRESS' 'MAC ADDRESS' 'MANUFACTURER' 'SSH'
+    draw_rule '├' '┼' '┤' widths
+
+    for line in "${DEVICES[@]}"; do
+        IFS=$'\t' read -r ip mac vendor <<< "$line"
+        name="${REG_NAME[$mac]:-UNKNOWN}"
+        port="$(device_scan_port "$name" "$ip" "${REG_PORT[$mac]:-$DEFAULT_SSH_PORT}")"
+        state="${SSH_STATE[$ip|$port]:-UNKNOWN}"
+        status_text="$state:$port"
+        row_color="$DIM"
+        case "$state" in
+            OPEN) row_color="$GREEN"; ((open_count += 1)) ;;
+            CLOSED) row_color="$RED"; ((closed_count += 1)) ;;
+            FILTERED) row_color="$YELLOW"; ((filtered_count += 1)) ;;
+            *) row_color="$DIM"; ((unknown_count += 1)) ;;
+        esac
+        [[ -n "${REG_NAME[$mac]:-}" ]] && ((registered_online += 1)) || ((unknown_devices += 1))
+        if (( ${IP_MAC_COUNT[$ip]:-0} > 1 || ${MAC_IP_COUNT[$mac]:-0} > 1 )); then
+            status_text+="!"
+        fi
+        name="$(clip_text "$name" "$device_w")"
+        vendor="$(clip_text "$vendor" "$vendor_w")"
+        status_text="$(clip_text "$status_text" "$status_w")"
+
+        printf '  %s│%s %s%-*s%s %s│%s %s%-*s%s %s│%s %s%-*s%s %s│%s %s%-*s%s %s│%s %s%-*s%s %s│%s\n' \
+            "$WHITE" "$NC" "$row_color" "$device_w" "$name" "$NC" \
+            "$WHITE" "$NC" "$row_color" "$ip_w" "$ip" "$NC" \
+            "$WHITE" "$NC" "$row_color" "$mac_w" "$mac" "$NC" \
+            "$WHITE" "$NC" "$row_color" "$vendor_w" "$vendor" "$NC" \
+            "$WHITE" "$NC" "$row_color" "$status_w" "$status_text" "$NC" "$WHITE" "$NC"
+    done
+    draw_rule '└' '┴' '┘' widths
+
+    printf '\n%sSCAN SUMMARY%s\n' "$BOLD" "$NC"
+    printf '  Unique IP addresses       : %d\n' "${#IPS[@]}"
+    printf '  Unique IP/MAC records     : %d\n' "${#DEVICES[@]}"
+    printf '  Registered interfaces seen: %d\n' "$registered_online"
+    printf '  Unknown interfaces        : %d\n' "$unknown_devices"
+    printf '  %sSSH OPEN                 : %d%s\n' "$GREEN" "$open_count" "$NC"
+    printf '  %sSSH CLOSED               : %d%s\n' "$RED" "$closed_count" "$NC"
+    printf '  %sSSH FILTERED             : %d%s\n' "$YELLOW" "$filtered_count" "$NC"
+    printf '  %sSSH UNKNOWN              : %d%s\n' "$DIM" "$unknown_count" "$NC"
+
+    # Report IPs that produced replies from more than one distinct MAC.
+    for ip in "${IPS[@]}"; do
+        if (( ${IP_MAC_COUNT[$ip]:-0} > 1 )); then
+            if (( conflict_count == 0 )); then
+                printf '\n%sPOSSIBLE IP CONFLICTS%s\n' "$YELLOW$BOLD" "$NC"
+                printf '  One IPv4 address was reported with multiple MAC addresses:\n'
+            fi
+            ((conflict_count += 1))
+            local macs=""
+            for line in "${DEVICES[@]}"; do
+                IFS=$'\t' read -r line_ip mac vendor <<< "$line"
+                if [[ "$line_ip" == "$ip" ]]; then
+                    [[ -n "$macs" ]] && macs+=', '
+                    macs+="$mac"
+                fi
+            done
+            printf '  %s -> %s\n' "$ip" "$macs"
+        fi
+    done
+    (( conflict_count == 0 )) && printf '\n%sNo duplicate-IP conflicts detected.%s\n' "$DIM" "$NC"
+    local duplicate_mac_count=0
+    for mac in "${!MAC_IP_COUNT[@]}"; do
+        if (( ${MAC_IP_COUNT[$mac]} > 1 )); then
+            if (( duplicate_mac_count == 0 )); then
+                printf '\n%sPOSSIBLE MAC/IP MAPPING CONFLICTS%s\n' "$YELLOW$BOLD" "$NC"
+            fi
+            ((duplicate_mac_count += 1))
+            printf '  %s appeared at multiple IP addresses.\n' "$mac"
+        fi
+    done
+    if (( conflict_count > 0 || duplicate_mac_count > 0 )); then
+        printf '  %s! = The IP/MAC mapping is ambiguous; ARPfolio will not offer SSH for it.%s\n' "$YELLOW" "$NC"
+    fi
+
+    if (( ${#IP_CHANGED_FROM[@]} > 0 )); then
+        printf '\n%sIP ADDRESS CHANGES%s\n' "$YELLOW$BOLD" "$NC"
+        for mac in "${!IP_CHANGED_FROM[@]}"; do
+            printf '  %s (%s): %s -> %s\n' "${REG_NAME[$mac]}" "$mac" \
+                "${IP_CHANGED_FROM[$mac]}" "${REG_LAST_IP[$mac]}"
+        done
+    fi
+
+    print_ssh_access_table
+    print_offline_saved_devices
+
+    printf '\n%sTip:%s arpfolio remember MAC_ADDRESS DEVICE_NAME  # remember a device\n' "$DIM" "$NC"
+    printf '%sTip:%s arpfolio connect DEVICE_NAME            # discover and SSH into it\n' "$DIM" "$NC"
+    printf '%sTip:%s arpfolio --help                        # show all commands\n\n' "$DIM" "$NC"
+}
+
+print_ssh_access_table() {
+    local line ip mac vendor name user port state command_text
+    local term_cols device_w=14 ip_w=15 mac_w=17 port_w=5 command_w
+    local max_command=0
+    local count=0 ambiguous_open=0
+    local -a widths=()
+
+    for line in "${DEVICES[@]}"; do
+        IFS=$'\t' read -r ip mac vendor <<< "$line"
+        name="${REG_NAME[$mac]:-UNKNOWN}"
+        port="$(device_scan_port "$name" "$ip" "${REG_PORT[$mac]:-$DEFAULT_SSH_PORT}")"
+        user="$(default_account_user "$name")"
+        state="${SSH_STATE[$ip|$port]:-UNKNOWN}"
+        [[ "$state" == OPEN ]] || continue
+        if (( ${IP_MAC_COUNT[$ip]:-0} > 1 || ${MAC_IP_COUNT[$mac]:-0} > 1 )); then
+            ((ambiguous_open += 1))
+            continue
+        fi
+        if [[ -n "$user" ]]; then
+            if [[ "$port" == 22 ]]; then
+                command_text="ssh $user@$ip"
+            else
+                command_text="ssh -p $port $user@$ip"
+            fi
+        else
+            command_text="arpfolio connect $name"
+        fi
+        (( ${#command_text} > max_command )) && max_command=${#command_text}
+        ((count += 1))
+    done
+
+    printf '\n%sSSH ACCESS%s  (%d unambiguous interface record(s) with an open SSH port)\n\n' "$BOLD$GREEN" "$NC" "$count"
+    if (( count == 0 )); then
+        if (( ambiguous_open > 0 )); then
+            printf '  %sSSH appeared open on %d record(s), but those IPs have conflicting MAC addresses.%s\n' "$YELLOW" "$ambiguous_open" "$NC"
+            printf '  No SSH command is offered for an ambiguous IP, to avoid connecting to the wrong device.\n'
+        else
+            printf '  %sNo discovered device has an open configured SSH port.%s\n' "$YELLOW" "$NC"
+        fi
+        return 0
+    fi
+
+    term_cols="$(terminal_columns)"
+    command_w=$((term_cols - 18 - device_w - ip_w - mac_w - port_w))
+    (( command_w > max_command )) && command_w=$max_command
+    (( command_w < 12 )) && command_w=12
+    (( command_w > 42 )) && command_w=42
+    widths=("$device_w" "$ip_w" "$mac_w" "$port_w" "$command_w")
+
+    draw_rule '┌' '┬' '┐' widths
+    print_table_header "${widths[@]}" 'DEVICE' 'IP ADDRESS' 'MAC ADDRESS' 'PORT' 'SSH COMMAND'
+    draw_rule '├' '┼' '┤' widths
+
+    for line in "${DEVICES[@]}"; do
+        IFS=$'\t' read -r ip mac vendor <<< "$line"
+        name="${REG_NAME[$mac]:-UNKNOWN}"
+        port="$(device_scan_port "$name" "$ip" "${REG_PORT[$mac]:-$DEFAULT_SSH_PORT}")"
+        user="$(default_account_user "$name")"
+        state="${SSH_STATE[$ip|$port]:-UNKNOWN}"
+        [[ "$state" == OPEN ]] || continue
+        (( ${IP_MAC_COUNT[$ip]:-0} > 1 || ${MAC_IP_COUNT[$mac]:-0} > 1 )) && continue
+        if [[ -n "$user" ]]; then
+            if [[ "$port" == 22 ]]; then
+                command_text="ssh $user@$ip"
+            else
+                command_text="ssh -p $port $user@$ip"
+            fi
+        else
+            command_text="arpfolio connect $name"
+        fi
+
+        printf '  %s│%s %s%-*s%s %s│%s %s%-*s%s %s│%s %s%-*s%s %s│%s %s%-*s%s %s│%s %s%-*s%s %s│%s\n' \
+            "$WHITE" "$NC" "$GREEN" "$device_w" "$(clip_text "$name" "$device_w")" "$NC" \
+            "$WHITE" "$NC" "$GREEN" "$ip_w" "$ip" "$NC" \
+            "$WHITE" "$NC" "$GREEN" "$mac_w" "$mac" "$NC" \
+            "$WHITE" "$NC" "$GREEN" "$port_w" "$port" "$NC" \
+            "$WHITE" "$NC" "$CYAN" "$command_w" "$(clip_text "$command_text" "$command_w")" "$NC" "$WHITE" "$NC"
+    done
+    draw_rule '└' '┴' '┘' widths
+    if (( ambiguous_open > 0 )); then
+        printf '  %sOmitted %d open SSH record(s) because their IP address had multiple MAC responders.%s\n'             "$YELLOW" "$ambiguous_open" "$NC"
+    fi
+}
+
+print_offline_saved_devices() {
+    local mac name ip seen user port line found=0
+    local -a offline_rows=()
+    for mac in "${!REG_NAME[@]}"; do
+        if [[ -z "${SEEN_MAC[$mac]:-}" ]]; then
+            name="${REG_NAME[$mac]}"
+            user="$(default_account_user "$name")"
+            [[ -n "$user" ]] || user='MULTIPLE'
+            offline_rows+=("$name"$'\t'"$mac"$'\t'"${REG_LAST_IP[$mac]}"$'\t'"$user"$'\t'"${REG_LAST_SEEN[$mac]}")
+            ((found += 1))
+        fi
+    done
+
+    printf '\n%sSAVED INTERFACES NOT SEEN%s  (%d)\n' "$BOLD" "$NC" "$found"
+    if (( found == 0 )); then
+        printf '  %sAll saved network interfaces were observed in this scan.%s\n' "$GREEN" "$NC"
+        return 0
+    fi
+
+    printf '  %-18s %-19s %-17s %-12s %s\n' 'DEVICE' 'LAST KNOWN IP' 'MAC ADDRESS' 'SSH USER' 'LAST SEEN'
+    while IFS=$'\t' read -r name mac ip user seen; do
+        [[ -n "$mac" ]] || continue
+        printf '  %s%-18s %-19s %-17s %-12s %s%s\n' \
+            "$DIM" "$name" "$ip" "$mac" "$user" "$seen" "$NC"
+    done < <(printf '%s\n' "${offline_rows[@]}" | sort -t $'\t' -k1,1 -k2,2)
+}
+
+# -----------------------------------------------------------------------------
+# Connect to a remembered device
+# -----------------------------------------------------------------------------
+
+command_connect() {
+    local target="$1" device_name="$1" requested_user="" user="" line ip mac vendor port state
+    local -a candidate_labels=() candidate_ips=() candidate_macs=() candidate_ports=()
+    local selected=0 choice i ambiguous=0 observed=0 known=0 account_total=0 key
+    shift
+
+    # Accept both connect USER@DEVICE and connect DEVICE --user USER.
+    if [[ "$target" == *@* ]]; then
+        [[ "$target" != *@*@* ]] || usage_error 'Use exactly one @ in USER@DEVICE.'
+        requested_user="${target%%@*}"
+        device_name="${target#*@}"
+        is_valid_user "$requested_user" || usage_error "Invalid SSH username: $requested_user"
+    fi
+
+    while (( $# > 0 )); do
+        case "$1" in
+            -i|--interface)
+                (( $# >= 2 )) || usage_error "$1 requires an interface name."
+                NETWORK_INTERFACE="$2"; shift 2
+                ;;
+            --user)
+                (( $# >= 2 )) || usage_error '--user requires a username.'
+                [[ -z "$requested_user" ]] || usage_error 'Specify the SSH username either as USER@DEVICE or with --user, not both.'
+                requested_user="$2"; shift 2
+                ;;
+            --no-color)
+                COLOR_ENABLED=0; shift
+                ;;
+            -h|--help)
+                show_help; return 0
+                ;;
+            *) usage_error "Unknown connect option: $1" ;;
+        esac
+    done
+    init_colors
+
+    is_valid_name "$device_name" || usage_error "Invalid device name: $device_name"
+    create_registry_if_needed
+    load_registry
+
+    for mac in "${!REG_NAME[@]}"; do
+        [[ "${REG_NAME[$mac]}" == "$device_name" ]] && ((known += 1))
+    done
+    (( known > 0 )) || fatal "Device '$device_name' is not registered. Use: arpfolio remember MAC_ADDRESS $device_name"
+
+    account_total="$(account_count "$device_name")"
+    if [[ -n "$requested_user" ]]; then
+        is_valid_user "$requested_user" || usage_error "Invalid SSH username: $requested_user"
+        account_is_registered "$device_name" "$requested_user" || fatal "SSH account '$requested_user' is not saved for '$device_name'. Add it with: arpfolio remember MAC_ADDRESS $device_name --user $requested_user"
+        user="$requested_user"
+    else
+        user="$(default_account_user "$device_name")"
+        if [[ -z "$user" && "$account_total" -gt 1 ]]; then
+            printf '\n%s has multiple SSH accounts and no default account is selected:\n' "$device_name"
+            if [[ ! -t 0 ]]; then
+                printf 'Use: arpfolio connect USER@%s\n' "$device_name" >&2
+                return 2
+            fi
+            local -a account_users=() account_ports=()
+            for key in "${!ACCOUNT_PORT[@]}"; do
+                [[ "${key%%|*}" == "$device_name" ]] || continue
+                account_users+=("${key#*|}")
+                account_ports+=("${ACCOUNT_PORT[$key]}")
+            done
+            for i in "${!account_users[@]}"; do
+                printf '  %d) %-18s port %s\n' "$((i + 1))" "${account_users[$i]}" "${account_ports[$i]}"
+            done
+            printf '  q) Cancel\n'
+            while true; do
+                read -r -p 'Select SSH account: ' choice
+                [[ "$choice" == q || "$choice" == Q ]] && return 0
+                [[ "$choice" =~ ^[0-9]+$ ]] || { printf 'Enter a listed number or q.\n'; continue; }
+                (( choice >= 1 && choice <= ${#account_users[@]} )) || { printf 'Selection out of range.\n'; continue; }
+                user="${account_users[$((choice - 1))]}"
+                break
+            done
+        elif [[ -z "$user" && "$account_total" -eq 0 ]]; then
+            fatal "No SSH account is saved for '$device_name'. Add one with: arpfolio remember MAC_ADDRESS $device_name --user USER"
+        fi
+    fi
+
+    port="$(account_port "$device_name" "$user" "$DEFAULT_SSH_PORT")"
+    REG_NAME_TARGET="$device_name"
+    run_discovery 1
+
+    for line in "${DEVICES[@]}"; do
+        IFS=$'\t' read -r ip mac vendor <<< "$line"
+        [[ "${REG_NAME[$mac]:-}" == "$device_name" ]] || continue
+        observed=1
+        state="${SSH_STATE[$ip|$port]:-UNKNOWN}"
+        if (( ${IP_MAC_COUNT[$ip]:-0} > 1 || ${MAC_IP_COUNT[$mac]:-0} > 1 )); then
+            ((ambiguous += 1))
+            continue
+        fi
+        if [[ "$state" == OPEN ]]; then
+            candidate_ips+=("$ip")
+            candidate_macs+=("$mac")
+            candidate_ports+=("$port")
+            candidate_labels+=("$device_name | $ip | $mac | $user | port $port")
+        fi
+    done
+
+    if (( ${#candidate_ips[@]} == 0 )); then
+        if (( observed == 0 )); then
+            printf '%sDevice %s was not discovered on this network.%s\n' "$YELLOW" "$device_name" "$NC"
+            printf '  No SSH connection was attempted using a saved IP address.\n'
+            for mac in "${!REG_NAME[@]}"; do
+                if [[ "${REG_NAME[$mac]}" == "$device_name" ]]; then
+                    printf '  Last known: %s (%s), seen %s\n' \
+                        "${REG_LAST_IP[$mac]}" "$mac" "${REG_LAST_SEEN[$mac]}"
+                fi
+            done
+        elif (( ambiguous > 0 )); then
+            printf '%sCannot safely connect: the observed IP/MAC mapping is ambiguous.%s\n' "$YELLOW" "$NC"
+        else
+            printf '%s%s was discovered, but SSH port %s is not open on its current IP address(es).%s\n' \
+                "$YELLOW" "$device_name" "$port" "$NC"
+            for line in "${DEVICES[@]}"; do
+                IFS=$'\t' read -r ip mac vendor <<< "$line"
+                [[ "${REG_NAME[$mac]:-}" == "$device_name" ]] || continue
+                printf '  Current: %s (%s), SSH %s\n' "$ip" "$mac" "${SSH_STATE[$ip|$port]:-UNKNOWN}"
+            done
+        fi
+        return 1
+    fi
+
+    if (( ${#candidate_ips[@]} > 1 )); then
+        printf '\nMultiple SSH-accessible interfaces are registered as %s:\n' "$device_name"
+        if [[ ! -t 0 ]]; then
+            printf 'Run this command in an interactive terminal to choose an interface.\n' >&2
+            return 2
+        fi
+        for i in "${!candidate_labels[@]}"; do
+            printf '  %d) %s\n' "$((i + 1))" "${candidate_labels[$i]}"
+        done
+        printf '  q) Cancel\n'
+        while true; do
+            read -r -p 'Select interface: ' choice
+            [[ "$choice" == q || "$choice" == Q ]] && return 0
+            [[ "$choice" =~ ^[0-9]+$ ]] || { printf 'Enter a listed number or q.\n'; continue; }
+            (( choice >= 1 && choice <= ${#candidate_ips[@]} )) || { printf 'Selection out of range.\n'; continue; }
+            selected=$((choice - 1))
+            break
+        done
+    fi
+
+    ip="${candidate_ips[$selected]}"
+    mac="${candidate_macs[$selected]}"
+    port="${candidate_ports[$selected]}"
+
+    printf '\n%sCONNECTION DETAILS%s\n' "$BOLD" "$NC"
+    printf '  Device       : %s\n' "$device_name"
+    printf '  MAC address  : %s\n' "$mac"
+    printf '  Current IP   : %s\n' "$ip"
+    printf '  SSH user     : %s\n' "$user"
+    printf '  SSH port     : %s\n' "$port"
+    printf '  SSH status   : %sOPEN%s\n' "$GREEN" "$NC"
+    if [[ -n "${IP_CHANGED_FROM[$mac]:-}" ]]; then
+        printf '  IP changed   : %s -> %s (same MAC address)\n' "${IP_CHANGED_FROM[$mac]}" "$ip"
+    fi
+    printf '  Host key     : OpenSSH verification remains enabled\n'
+    printf '\nStarting SSH session...\n'
+
+    # Deliberately keep OpenSSH's normal host-key checking. A changed address
+    # may trigger a host-key warning, which must be reviewed by the operator.
+    if [[ "$port" == 22 ]]; then
+        command ssh "$user@$ip"
+    else
+        command ssh -p "$port" "$user@$ip"
+    fi
+}
+
+command_set_default() {
+    local name="$1" user="$2" key found=0
+    is_valid_name "$name" || usage_error "Invalid device name: $name"
+    is_valid_user "$user" || usage_error "Invalid SSH username: $user"
+    require_commands registry-write
+    create_registry_if_needed
+    acquire_registry_lock
+    load_registry
+    account_is_registered "$name" "$user" || {
+        release_registry_lock
+        fatal "Account '$user' is not registered for '$name'. Use: arpfolio remember MAC_ADDRESS $name --user $user"
+    }
+    for key in "${!ACCOUNT_PORT[@]}"; do
+        [[ "${key%%|*}" == "$name" ]] || continue
+        ACCOUNT_DEFAULT["$key"]=0
+    done
+    ACCOUNT_DEFAULT["$name|$user"]=1
+    save_accounts_locked
+    release_registry_lock
+    printf 'Default SSH account for %s is now %s.\n' "$name" "$user"
+}
+
+command_info() {
+    local name="$1" mac key user port found=0
+    require_commands registry-write
+    is_valid_name "$name" || usage_error "Invalid device name: $name"
+    create_registry_if_needed
+    load_registry
+    printf '\n%sDEVICE INFORMATION%s: %s\n' "$BOLD" "$NC" "$name"
+    for mac in "${!REG_NAME[@]}"; do
+        [[ "${REG_NAME[$mac]}" == "$name" ]] || continue
+        ((found += 1))
+        printf '  Interface: %s | last IP: %s | last seen: %s\n' \
+            "$mac" "${REG_LAST_IP[$mac]}" "${REG_LAST_SEEN[$mac]}"
+    done
+    (( found > 0 )) || fatal "Device '$name' is not registered."
+    printf '  SSH accounts:\n'
+    for key in "${!ACCOUNT_PORT[@]}"; do
+        [[ "${key%%|*}" == "$name" ]] || continue
+        user="${key#*|}"; port="${ACCOUNT_PORT[$key]}"
+        printf '    %-16s port %-5s%s\n' "$user" "$port" \
+            "$( [[ "$(default_account_user "$name")" == "$user" ]] && printf '[default]' )"
+    done
+    printf '\n'
+}
+
+# -----------------------------------------------------------------------------
+# Help and command-line parsing
+# -----------------------------------------------------------------------------
+
+show_help() {
+    cat <<'HELP_EOF'
+ARPfolio - local network discovery and headless-device SSH manager
+
+USAGE
+  arpfolio [scan] [OPTIONS]
+  arpfolio remember MAC_ADDRESS DEVICE_NAME [--user USER] [--port PORT]
+  arpfolio list
+  arpfolio info DEVICE_NAME
+  arpfolio set-default DEVICE_NAME USER
+  arpfolio connect DEVICE_NAME [--user USER] [--interface IFACE]
+  arpfolio connect USER@DEVICE_NAME [--interface IFACE]
+  arpfolio forget MAC_ADDRESS
+  arpfolio forget-device DEVICE_NAME
+  arpfolio --help | -h
+  arpfolio --version | -V
+
+COMMANDS
+  scan                    Discover local devices and check configured SSH ports.
+  remember MAC NAME       Save/update a network interface and add an SSH account.
+                          Repeating this with another --user adds another account.
+  list                    List saved interfaces and SSH accounts.
+  info NAME               Show a device's interfaces and SSH accounts.
+  set-default NAME USER   Select the default SSH account used by connect NAME.
+  connect NAME            Freshly discover the device, resolve its current IP,
+                          and connect using its default/only account. If multiple
+                          accounts have no default, an interactive choice appears.
+  connect USER@NAME       Connect with a specific saved SSH account.
+  forget MAC              Remove one registered network interface.
+  forget-device NAME      Remove the device's interfaces and all its SSH accounts.
+
+SCAN OPTIONS
+  -i, --interface IFACE   Select the network interface (default: default route).
+  -p, --port PORT         Default SSH port for unregistered devices.
+      --no-color          Disable colored terminal output.
+
+REMEMBER OPTIONS
+      --user USER         SSH username (default: SSH_USER or root).
+      --port PORT         SSH TCP port (default: SSH_PORT or 22).
+
+CONNECT OPTIONS
+      --user USER         Alternative form of USER@DEVICE_NAME.
+  -i, --interface IFACE   Select the network interface used for discovery.
+      --no-color          Disable colored terminal output.
+
+ENVIRONMENT
+  ARPFOLIO_DATA_DIR       Override the data directory.
+  XDG_DATA_HOME           XDG data directory (default: ~/.local/share).
+  IFACE                   Default network interface for scans.
+  SSH_USER                Default username used by 'remember' when omitted.
+  SSH_PORT                Default SSH port (default: 22).
+  NO_COLOR                Disable ANSI colors when set to a non-empty value.
+
+REGISTRY
+  devices.tsv              MAC, device name, and last-known interface details.
+  accounts.tsv             Device name, SSH username, port, and default account.
+  Both files are stored under ~/.local/share/arpfolio by default, with
+  owner-only permissions. Legacy v9.0 SSH account data is migrated automatically.
+  No passwords or private keys are stored.
+
+EXAMPLES
+  arpfolio
+  arpfolio scan --interface wlo1
+  arpfolio remember ec:b5:0a:98:3e:a0 NY_radxa --user radxa
+  arpfolio remember ec:b5:0a:98:3e:a0 NY_radxa --user root
+  arpfolio remember ec:b5:0a:98:3e:a0 NY_radxa --user developer
+  arpfolio set-default NY_radxa radxa
+  arpfolio connect NY_radxa
+  arpfolio connect root@NY_radxa
+  arpfolio connect NY_radxa --user developer
+  arpfolio info NY_radxa
+  arpfolio list
+  arpfolio forget ec:b5:0a:98:3e:a0
+  arpfolio forget-device NY_radxa
+
+NOTES
+  ARP discovery works only on the local Layer-2 network/VLAN and uses sudo.
+  SSH OPEN means the TCP port accepts connections, not that authentication works.
+  Devices are matched by MAC, not by their DHCP-assigned IP address.
+  An offline device is never contacted through its stale last-known IP.
+  IP-to-MAC conflicts are treated as ambiguous and are not used for SSH.
+  OpenSSH host-key verification is not disabled by ARPfolio.
+  Only scan networks and devices you own or are authorized to administer.
+HELP_EOF
+}
+
+show_version() {
+    printf '%s %s\n' "$PROGRAM_NAME" "$VERSION"
+}
+
+main() {
+    check_bash_version
+
+    local command_name="scan"
+    if (( $# > 0 )); then
+        case "$1" in
+            -h|--help) show_help; return 0 ;;
+            -V|--version) show_version; return 0 ;;
+            scan|remember|list|info|set-default|connect|forget|forget-device)
+                command_name="$1"; shift
+                ;;
+            -*) usage_error "Unknown option: $1. Try 'arpfolio --help'." ;;
+            *) usage_error "Unknown command: $1. Try 'arpfolio --help'." ;;
+        esac
+    fi
+
+    case "$command_name" in
+        scan)
+            while (( $# > 0 )); do
+                case "$1" in
+                    -i|--interface)
+                        (( $# >= 2 )) || usage_error "$1 requires an interface name."
+                        NETWORK_INTERFACE="$2"; shift 2
+                        ;;
+                    -p|--port)
+                        (( $# >= 2 )) || usage_error "$1 requires a TCP port."
+                        is_valid_port "$2" || usage_error "Invalid SSH port: $2"
+                        DEFAULT_SSH_PORT="$((10#$2))"; shift 2
+                        ;;
+                    --no-color)
+                        COLOR_ENABLED=0; shift
+                        ;;
+                    -h|--help)
+                        show_help; return 0
+                        ;;
+                    *) usage_error "Unknown scan option: $1" ;;
+                esac
+            done
+            is_valid_port "$DEFAULT_SSH_PORT" || fatal "SSH_PORT must be a valid TCP port from 1 to 65535."
+            DEFAULT_SSH_PORT="$((10#$DEFAULT_SSH_PORT))"
+            is_valid_user "$DEFAULT_SSH_USER" || fatal "SSH_USER is not a valid Unix username."
+            init_colors
+            command_scan
+            ;;
+        remember)
+            (( $# >= 2 )) || usage_error 'Usage: arpfolio remember MAC_ADDRESS DEVICE_NAME [--user USER] [--port PORT]'
+            init_colors
+            command_remember "$@"
+            ;;
+        list)
+            (( $# == 0 )) || usage_error 'Usage: arpfolio list'
+            init_colors
+            command_list
+            ;;
+        info)
+            (( $# == 1 )) || usage_error 'Usage: arpfolio info DEVICE_NAME'
+            init_colors
+            command_info "$1"
+            ;;
+        set-default)
+            (( $# == 2 )) || usage_error 'Usage: arpfolio set-default DEVICE_NAME USER'
+            init_colors
+            command_set_default "$1" "$2"
+            ;;
+        forget)
+            (( $# == 1 )) || usage_error 'Usage: arpfolio forget MAC_ADDRESS'
+            init_colors
+            command_forget_mac "$1"
+            ;;
+        forget-device)
+            (( $# == 1 )) || usage_error 'Usage: arpfolio forget-device DEVICE_NAME'
+            init_colors
+            command_forget_device "$1"
+            ;;
+        connect)
+            (( $# >= 1 )) || usage_error 'Usage: arpfolio connect [USER@]DEVICE_NAME [--user USER] [--interface IFACE]'
+            is_valid_port "$DEFAULT_SSH_PORT" || fatal "SSH_PORT must be a valid TCP port from 1 to 65535."
+            DEFAULT_SSH_PORT="$((10#$DEFAULT_SSH_PORT))"
+            init_colors
+            require_commands connect-ssh
+            command_connect "$@"
+            ;;
+    esac
+}
+
+main "$@"
