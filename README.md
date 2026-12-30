@@ -17,6 +17,10 @@ ARPfolio is a Bash command-line tool for developers and makers who work with Ras
 
 > ARPfolio discovers devices on the same Layer-2 network (typically your current LAN or VLAN). It does not discover devices across routers or separate VLANs.
 
+
+<img width="778" height="978" alt="WhatsApp Image 2026-12-31 at 12 40 25 AM" src="https://github.com/user-attachments/assets/dcaf3d0e-fdd7-4bb5-912a-8855f70eb6f5" />
+
+
 ## Requirements
 
 - Linux and **Bash 4.3 or newer**
