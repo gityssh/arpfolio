@@ -1126,9 +1126,10 @@ print_scan_report() {
     print_ssh_access_table
     print_offline_saved_devices
 
-    printf '\n%sTip:%s arpfolio remember MAC_ADDRESS DEVICE_NAME  # remember a device\n' "$DIM" "$NC"
+    printf '\n%sTip:%s arpfolio remember MAC_ADDRESS DEVICE_NAME --user USER_NAME  # remember a device\n' "$DIM" "$NC"
     printf '%sTip:%s arpfolio connect DEVICE_NAME            # discover and SSH into it\n' "$DIM" "$NC"
-    printf '%sTip:%s arpfolio --help                        # show all commands\n\n' "$DIM" "$NC"
+    printf '%sTip:%s arpfolio connect USER_NAME@DEVICE_NAME            # discover and SSH into it\n' "$DIM" "$NC"
+    printf '%sTip:%s arpfolio --help                       # show all commands\n\n' "$DIM" "$NC"
 }
 
 print_ssh_access_table() {
