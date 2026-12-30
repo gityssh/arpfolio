@@ -10,9 +10,9 @@
 # Repository-ready single-file implementation.
 #
 # Requirements:
-#   Bash 4.3+, iproute2, arp-scan, Nmap, util-linux (flock), awk, sort, and
-#   standard GNU/Linux utilities. sudo is needed for ARP discovery unless run as
-#   root; the OpenSSH client is needed only for the connect command.
+#   Bash 4.3+, iproute2, arp-scan, util-linux (flock), awk, sort, and standard
+#   GNU/Linux utilities. Nmap is used by scan reporting; OpenSSH is used by
+#   connect. sudo is needed for ARP discovery unless run as root.
 #
 # Data:
 #   ${XDG_DATA_HOME:-$HOME/.local/share}/arpfolio/devices.tsv
@@ -43,8 +43,8 @@
 #   - ARP discovery is limited to the local IPv4 broadcast domain/VLAN.
 #   - A MAC address identifies a network interface, not necessarily a whole
 #     physical board. A board with Ethernet and Wi-Fi can have two MACs.
-#   - SSH OPEN means the TCP port accepts connections; it does not mean that
-#     authentication will succeed.
+#   - Scan SSH states are Nmap observations; connect tests SSH directly.
+#   - SSH authentication still depends on the remote account and credentials.
 #   - Use only on networks you own or are authorized to administer.
 # =============================================================================
 
@@ -52,7 +52,7 @@ set -o nounset
 set -o pipefail
 
 readonly PROGRAM_NAME="arpfolio"
-readonly VERSION="9.1.0"
+readonly VERSION="9.2.0"
 readonly REGISTRY_HEADER=$'# ARPfolio device registry v1\n# MAC_ADDRESS\tDEVICE_NAME\tSSH_USER\tSSH_PORT\tLAST_IP\tLAST_SEEN'
 readonly ACCOUNT_HEADER=$'# ARPfolio SSH account registry v1\n# DEVICE_NAME\tSSH_USER\tSSH_PORT\tIS_DEFAULT' 
 
@@ -256,10 +256,14 @@ require_commands() {
     local context="$1" cmd
     local -a required=(awk sort date mkdir mktemp chmod mv rm cat sed)
     case "$context" in
-        scan|connect)
+        scan)
             required+=(ip arp-scan nmap flock)
             # Non-root users need sudo for ARP discovery; root can run arp-scan
             # directly and should not need a sudo installation.
+            (( EUID == 0 )) || required+=(sudo)
+            ;;
+        connect-discovery)
+            required+=(ip arp-scan flock)
             (( EUID == 0 )) || required+=(sudo)
             ;;
         registry-write)
@@ -894,7 +898,12 @@ update_registry_from_scan() {
 
 run_discovery() {
     local quiet="${1:-0}" port_list nmap_rc
-    require_commands scan
+    if [[ "$quiet" == 1 ]]; then
+        # Connecting needs fresh ARP identity discovery, not an Nmap port scan.
+        require_commands connect-discovery
+    else
+        require_commands scan
+    fi
     create_registry_if_needed
     load_registry
     detect_interface
@@ -937,13 +946,16 @@ run_discovery() {
         return 0
     fi
 
-    port_list="$(make_port_list)"
-    if [[ "$quiet" != 1 ]]; then
-        printf '%s[2/2]%s Checking SSH ports on %d unique IP address(es)...\n' \
-            "$YELLOW" "$NC" "${#IPS[@]}"
-    else
-        printf 'Checking SSH availability...\n'
+    # The interactive scan reports inferred port states. The connect command
+    # deliberately skips Nmap: OpenSSH itself is the authoritative TCP test.
+    if [[ "$quiet" == 1 ]]; then
+        update_registry_from_scan
+        return 0
     fi
+
+    port_list="$(make_port_list)"
+    printf '%s[2/2]%s Checking SSH ports on %d unique IP address(es)...\n' \
+        "$YELLOW" "$NC" "${#IPS[@]}"
 
     nmap_rc=0
     nmap -n -Pn -sT -p "$port_list" -T4 --max-retries 2 \
@@ -1129,7 +1141,7 @@ print_scan_report() {
     printf '\n%sTip:%s arpfolio remember MAC_ADDRESS DEVICE_NAME --user USER_NAME  # remember a device\n' "$DIM" "$NC"
     printf '%sTip:%s arpfolio connect DEVICE_NAME            # discover and SSH into it\n' "$DIM" "$NC"
     printf '%sTip:%s arpfolio connect USER_NAME@DEVICE_NAME            # discover and SSH into it\n' "$DIM" "$NC"
-    printf '%sTip:%s arpfolio --help                       # show all commands\n\n' "$DIM" "$NC"
+    printf '%sTip:%s arpfolio --help                        # show all commands\n\n' "$DIM" "$NC"
 }
 
 print_ssh_access_table() {
@@ -1336,17 +1348,16 @@ command_connect() {
         IFS=$'\t' read -r ip mac vendor <<< "$line"
         [[ "${REG_NAME[$mac]:-}" == "$device_name" ]] || continue
         observed=1
-        state="${SSH_STATE[$ip|$port]:-UNKNOWN}"
         if (( ${IP_MAC_COUNT[$ip]:-0} > 1 || ${MAC_IP_COUNT[$mac]:-0} > 1 )); then
             ((ambiguous += 1))
             continue
         fi
-        if [[ "$state" == OPEN ]]; then
-            candidate_ips+=("$ip")
-            candidate_macs+=("$mac")
-            candidate_ports+=("$port")
-            candidate_labels+=("$device_name | $ip | $mac | $user | port $port")
-        fi
+        # A fresh, unambiguous ARP match is enough to select the endpoint.
+        # Do not gate SSH on Nmap's OPEN/FILTERED/CLOSED classification.
+        candidate_ips+=("$ip")
+        candidate_macs+=("$mac")
+        candidate_ports+=("$port")
+        candidate_labels+=("$device_name | $ip | $mac | $user | port $port")
     done
 
     if (( ${#candidate_ips[@]} == 0 )); then
@@ -1362,19 +1373,14 @@ command_connect() {
         elif (( ambiguous > 0 )); then
             printf '%sCannot safely connect: the observed IP/MAC mapping is ambiguous.%s\n' "$YELLOW" "$NC"
         else
-            printf '%s%s was discovered, but SSH port %s is not open on its current IP address(es).%s\n' \
-                "$YELLOW" "$device_name" "$port" "$NC"
-            for line in "${DEVICES[@]}"; do
-                IFS=$'\t' read -r ip mac vendor <<< "$line"
-                [[ "${REG_NAME[$mac]:-}" == "$device_name" ]] || continue
-                printf '  Current: %s (%s), SSH %s\n' "$ip" "$mac" "${SSH_STATE[$ip|$port]:-UNKNOWN}"
-            done
+            printf '%s%s was discovered, but its IP/MAC mapping could not be selected safely.%s\n' \
+                "$YELLOW" "$device_name" "$NC"
         fi
         return 1
     fi
 
     if (( ${#candidate_ips[@]} > 1 )); then
-        printf '\nMultiple SSH-accessible interfaces are registered as %s:\n' "$device_name"
+        printf '\nMultiple unambiguous interfaces are registered as %s:\n' "$device_name"
         if [[ ! -t 0 ]]; then
             printf 'Run this command in an interactive terminal to choose an interface.\n' >&2
             return 2
@@ -1403,7 +1409,7 @@ command_connect() {
     printf '  Current IP   : %s\n' "$ip"
     printf '  SSH user     : %s\n' "$user"
     printf '  SSH port     : %s\n' "$port"
-    printf '  SSH status   : %sOPEN%s\n' "$GREEN" "$NC"
+    printf '  SSH method   : Direct connection (Nmap pre-scan skipped)\n'
     if [[ -n "${IP_CHANGED_FROM[$mac]:-}" ]]; then
         printf '  IP changed   : %s -> %s (same MAC address)\n' "${IP_CHANGED_FROM[$mac]}" "$ip"
     fi
@@ -1412,11 +1418,7 @@ command_connect() {
 
     # Deliberately keep OpenSSH's normal host-key checking. A changed address
     # may trigger a host-key warning, which must be reviewed by the operator.
-    if [[ "$port" == 22 ]]; then
-        command ssh "$user@$ip"
-    else
-        command ssh -p "$port" "$user@$ip"
-    fi
+    command ssh -o ConnectTimeout=5 -p "$port" "$user@$ip"
 }
 
 command_set_default() {
